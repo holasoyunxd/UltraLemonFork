@@ -409,17 +409,26 @@ static __nocfi int krp_gpufreq_commit_ret(struct kretprobe_instance *ri,
 					  struct pt_regs *regs)
 {
 	struct gpu_commit_args *a = (struct gpu_commit_args *)ri->data;
-	bool is_patched_idx = (a->oppidx >= 0 && a->oppidx < GPU_OPP_MAX &&
-				g_gpu_patched[a->oppidx]);
+	struct gpufreq_opp_info *wt;
+	bool freq_changed = false;
 
 	if (atomic_read(&oc_mt6789_suspended))
 		return 0;
-	if (g_gpu_oc_active && g_oc_wq && a->target == TARGET_GPU && is_patched_idx) {
+
+	if (a->oppidx >= 0 && a->oppidx < GPU_OPP_MAX && g_gpu_patched[a->oppidx] &&
+	    sym_gpufreq_get_working_table) {
+		wt = (struct gpufreq_opp_info *)sym_gpufreq_get_working_table(TARGET_GPU);
+		if (wt && wt[a->oppidx].freq != g_gpu_orig[a->oppidx].freq)
+			freq_changed = true;
+	}
+
+	if (g_gpu_oc_active && g_oc_wq && a->target == TARGET_GPU && freq_changed) {
 		atomic_set(&g_last_commit_idx, a->oppidx);
 		queue_delayed_work(g_oc_wq, &g_gpu_pll_work, 0);
 	}
 	return 0;
 }
+
 
 static int lazy_map_hw(void)
 {
