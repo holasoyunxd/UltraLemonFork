@@ -131,6 +131,7 @@ static void __iomem *g_apmixed_va;
 static unsigned int gpu_target_khz  = 0;
 static unsigned int gpu_target_volt  = 0;
 static unsigned int gpu_target_vsram = 0;
+static unsigned int gpu_target_idx   = 0;
 static int          gpu_oc_apply     = 0;
 static char gpu_oc_result[128] = "not applied";
 static char gpu_opp_table[4096] = "";
@@ -141,6 +142,8 @@ module_param(gpu_target_volt,  uint, 0644);
 MODULE_PARM_DESC(gpu_target_volt,  "GPU target volt mV*100 (e.g. 90000=900mV)");
 module_param(gpu_target_vsram, uint, 0644);
 MODULE_PARM_DESC(gpu_target_vsram, "GPU vsram mV*100 (0=same as volt)");
+module_param(gpu_target_idx,  uint, 0644);
+MODULE_PARM_DESC(gpu_target_idx,  "GPU OPP index that gpu_oc_apply patches (default 0 = max state). idx>0 must stay strictly between its neighbours");
 module_param_string(gpu_oc_result, gpu_oc_result, sizeof(gpu_oc_result), 0444);
 MODULE_PARM_DESC(gpu_oc_result, "GPU OC status (read-only)");
 
@@ -268,14 +271,22 @@ static __nocfi void ged_snapshot_resync(int idx, const struct gpufreq_opp_info *
 }
 
 static __nocfi int gpu_patch_working_table(unsigned int freq, unsigned int volt,
-			   unsigned int vsram)
+										   unsigned int vsram)
 {
 	struct gpufreq_opp_info *wt, *st = NULL;
+	unsigned int idx = gpu_target_idx; /* sample once: the param is writable at any time */
+	unsigned int next_freq;
 	int n, ret;
 
 	if (!sym_gpufreq_get_working_table || !sym_gpufreq_get_opp_num) {
 		snprintf(gpu_oc_result, sizeof(gpu_oc_result), "FAIL: GPU symbols not resolved");
 		return -ENODEV;
+	}
+
+	if (idx >= GPU_OPP_MAX) {
+		snprintf(gpu_oc_result, sizeof(gpu_oc_result),
+				 "FAIL: gpu_target_idx %u >= %d", idx, GPU_OPP_MAX);
+		return -EINVAL;
 	}
 
 	n  = sym_gpufreq_get_opp_num(TARGET_GPU);
@@ -288,16 +299,33 @@ static __nocfi int gpu_patch_working_table(unsigned int freq, unsigned int volt,
 		return -ENODATA;
 	}
 
-	ret = gpu_patch_one_index(wt, st, n, 0, freq, volt, vsram);
+	if (idx >= (unsigned int)n) {
+		snprintf(gpu_oc_result, sizeof(gpu_oc_result),
+				 "FAIL: gpu_target_idx %u >= opp_num %d", idx, n);
+		return -EINVAL;
+	}
+
+	/* Keep the table strictly descending when an intermediate state is edited. */
+	if (idx) {
+		next_freq = (idx + 1 < (unsigned int)n) ? wt[idx + 1].freq : 0;
+		if (freq >= wt[idx - 1].freq || freq <= next_freq) {
+			snprintf(gpu_oc_result, sizeof(gpu_oc_result),
+					 "FAIL: idx%u freq %u not between neighbours (%u > f > %u)",
+					 idx, freq, wt[idx - 1].freq, next_freq);
+			return -ERANGE;
+		}
+	}
+
+	ret = gpu_patch_one_index(wt, st, n, (int)idx, freq, volt, vsram);
 	if (ret) {
-		snprintf(gpu_oc_result, sizeof(gpu_oc_result), "FAIL: idx0 patch rejected (%d)", ret);
+		snprintf(gpu_oc_result, sizeof(gpu_oc_result), "FAIL: idx%u patch rejected (%d)", idx, ret);
 		return ret;
 	}
-	ged_snapshot_resync(0, &wt[0]);
+	ged_snapshot_resync((int)idx, &wt[idx]);
 	snprintf(gpu_oc_result, sizeof(gpu_oc_result),
-		 "OK: idx0 freq=%u volt=%u vsram=%u (n=%d, signed=%s, ged_sync=%s)",
-		 freq, volt, vsram, n, st ? "yes" : "no",
-		 (sym_ged_g_working_table && *sym_ged_g_working_table) ? "yes" : "no");
+			 "OK: idx%u freq=%u volt=%u vsram=%u (n=%d, signed=%s, ged_sync=%s)",
+			 idx, freq, volt, vsram, n, st ? "yes" : "no",
+			 (sym_ged_g_working_table && *sym_ged_g_working_table) ? "yes" : "no");
 	return 0;
 }
 
@@ -477,7 +505,7 @@ static const struct kernel_param_ops gpu_oc_apply_ops = {
 	.get = gpu_oc_apply_get,
 };
 module_param_cb(gpu_oc_apply, &gpu_oc_apply_ops, &gpu_oc_apply, 0644);
-MODULE_PARM_DESC(gpu_oc_apply, "Write 1 to apply gpu_target_khz/volt/vsram to OPP idx0");
+MODULE_PARM_DESC(gpu_oc_apply, "Write 1 to apply gpu_target_khz/volt/vsram to OPP gpu_target_idx (default idx0); gpu_target_khz=0 restores ALL patched indexes");
 
 #define LUT_MAX_ENTRIES   32U
 #define LUT_FREQ          GENMASK(11, 0)
@@ -765,10 +793,14 @@ static unsigned int g_ll_requested_min_khz;
 static unsigned int g_b_requested_min_khz;
 static unsigned int g_prime_requested_min_khz;
 static int          cpu_oc_apply      = 0;
+/* OPP index that cpu_oc_apply edits (0 = max state, legacy behaviour). */
+static unsigned int cpu_target_idx    = 0;
+module_param(cpu_target_idx, uint, 0644);
+MODULE_PARM_DESC(cpu_target_idx, "CPU OPP index patched by cpu_oc_apply using cpu_*_target_khz / cpu_*_volt_raw (default 0). idx>0: policy max/EM table are NOT touched; freq must stay strictly between idx-1 and idx+1; the last OPP is refused");
 module_param_named(cpu_little_target_khz, cpu_ll_target_khz, uint, 0644);
-MODULE_PARM_DESC(cpu_little_target_khz, "Little cluster idx0 target freq in KHz (0=leave alone)");
+MODULE_PARM_DESC(cpu_little_target_khz, "Little cluster target freq in KHz for OPP cpu_target_idx (0=leave alone/restore)");
 module_param_named(cpu_big_target_khz, cpu_b_target_khz, uint, 0644);
-MODULE_PARM_DESC(cpu_big_target_khz, "Big cluster idx0 target freq in KHz (0=leave alone)");
+MODULE_PARM_DESC(cpu_big_target_khz, "Big cluster target freq in KHz for OPP cpu_target_idx (0=leave alone/restore)");
 module_param_cb(cpu_prime_target_khz, &cpu_prime_target_ops, &cpu_prime_target_khz, 0644);
 MODULE_PARM_DESC(cpu_prime_target_khz, "Prime cluster idx0 target freq in KHz (active only when three CPU policies are detected; 0=leave alone)");
 
@@ -784,6 +816,8 @@ MODULE_PARM_DESC(cpu_oc_result, "CPU OC status (read-only)");
 static unsigned int g_ll_orig_khz, g_b_orig_khz;
 static unsigned int g_ll_orig_volt, g_b_orig_volt;
 static bool         g_ll_have_orig, g_b_have_orig;
+/* idx0 targets that were actually applied; the guardian pins policy->max to these only. */
+static unsigned int g_ll_idx0_target, g_b_idx0_target, g_prime_idx0_target;
 
 static unsigned int cpu_volt_abs_max(void)
 {
@@ -820,22 +854,23 @@ static int mirror_count_opp(struct cpufreq_policy *policy)
 #define QUIESCE_POLL_US     500U
 #define QUIESCE_TIMEOUT_US  50000U
 
-static int quiesce_off_idx0(struct cpufreq_policy *policy, struct cpufreq_mtk_mirror *c,
-			     struct freq_qos_request *qos_req)
+static int quiesce_off_idx(struct cpufreq_policy *policy, struct cpufreq_mtk_mirror *c,
+						   struct freq_qos_request *qos_req, unsigned int idx)
 {
 	unsigned int waited_us = 0;
 	int ret;
 
-	if (mirror_count_opp(policy) < 2)
+	/* Park the cluster on idx+1 or lower so row idx is not in use while rewritten. */
+	if (mirror_count_opp(policy) < (int)idx + 2)
 		return -ENODATA;
 
 	ret = freq_qos_add_request(&policy->constraints, qos_req, FREQ_QOS_MAX,
-				    policy->freq_table[1].frequency);
+							   policy->freq_table[idx + 1].frequency);
 	if (ret < 0)
 		return ret;
 
 	while (waited_us < QUIESCE_TIMEOUT_US) {
-		if (readl_relaxed(c->reg_bases[REG_FREQ_PERF_STATE]) != 0)
+		if (readl_relaxed(c->reg_bases[REG_FREQ_PERF_STATE]) > idx)
 			return 0;
 
 		usleep_range(QUIESCE_POLL_US, QUIESCE_POLL_US * 2);
@@ -871,17 +906,40 @@ static int patch_em_table(unsigned int rep_cpu, unsigned int use_khz)
 	return ret;
 }
 
-static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
-			       unsigned int *orig_khz, unsigned int *orig_volt,
-			       bool *have_orig)
+/*
+ * Patch one OPP row of one cpufreq policy.
+ *
+ * idx == 0 keeps the original behaviour exactly (max state): voltage follow,
+ * cpuinfo.max_freq / policy->max / policy->min and the EM table are updated.
+ *
+ * idx > 0 (intermediate state) only rewrites LUT row idx and
+ * policy->freq_table[idx]. It never touches cpuinfo.max_freq, policy->max,
+ * policy->min or the EM table, so the system maximum cannot drop. Extra checks:
+ *  - idx must have a lower neighbour (the last OPP is refused: the cluster
+ *    cannot be parked below it while the row is rewritten),
+ *  - target must stay strictly between freq_table[idx-1] and freq_table[idx+1],
+ *  - an explicit cpu_*_volt_raw is the voltage for that row (either direction),
+ *    bounded by the absolute ceiling and by +/- cpu_volt_max_delta_raw vs stock;
+ *    it is only written to hardware when cpu_volt_write_enable=1.
+ * target_khz == 0 restores the stock frequency (and, for idx > 0, the stock
+ * voltage bits as originally read).
+ */
+static int patch_cluster_idx(unsigned int rep_cpu, unsigned int idx,
+							 unsigned int target_khz,
+							 unsigned int *orig_khz, unsigned int *orig_volt,
+							 bool *have_orig)
 {
 	struct cpufreq_policy *policy;
 	struct cpufreq_mtk_mirror *c;
 	struct freq_qos_request qos_req;
 	unsigned int use_khz, cap_khz, old_max, new_volt, override_volt;
+	void __iomem *row;
 	s64 dv = 0;
 	u32 raw;
-	int ret, policy_idx;
+	int ret, policy_idx, nr_opp;
+
+	if (idx >= LUT_MAX_ENTRIES)
+		return -EINVAL;
 
 	policy = cpufreq_cpu_get(rep_cpu);
 	if (!policy)
@@ -893,10 +951,17 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 	}
 	c = (struct cpufreq_mtk_mirror *)policy->driver_data;
 	policy_idx = cpu_policy_index(rep_cpu);
+	nr_opp = mirror_count_opp(policy);
+
+	if (idx && (int)idx >= nr_opp - 1) {
+		cpufreq_cpu_put(policy);
+		return -EINVAL;
+	}
+	row = c->reg_bases[REG_FREQ_LUT_TABLE] + idx * LUT_ROW_SIZE;
 
 	if (!*have_orig) {
-		*orig_khz = policy->freq_table[0].frequency;
-		raw = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE]);
+		*orig_khz = policy->freq_table[idx].frequency;
+		raw = readl_relaxed(row);
 		*orig_volt = FIELD_GET(LUT_VOLT, raw);
 		*have_orig = true;
 	}
@@ -912,6 +977,14 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 			return -ERANGE;
 		}
 		use_khz = target_khz;
+		if (idx && (use_khz >= policy->freq_table[idx - 1].frequency ||
+					use_khz <= policy->freq_table[idx + 1].frequency)) {
+			pr_err("oc_mt6789: cpu%u idx%u freq %u KHz must be between idx%u (%u) and idx%u (%u)\n",
+				   rep_cpu, idx, use_khz, idx - 1, policy->freq_table[idx - 1].frequency,
+				   idx + 1, policy->freq_table[idx + 1].frequency);
+			cpufreq_cpu_put(policy);
+			return -EDOM;
+		}
 	}
 
 
@@ -925,33 +998,45 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 	else
 		override_volt = 0; /* Other policies derive voltage from their own LUT slope. */
 	new_volt = *orig_volt;
-	if (use_khz > *orig_khz && (cpu_volt_follow || override_volt)) {
-		if (override_volt) {
-			new_volt = DIV_ROUND_UP(override_volt, CPU_VOLT_STEP_RAW) *
-				   CPU_VOLT_STEP_RAW;
-			if (new_volt < *orig_volt)
-				new_volt = *orig_volt;
-		} else if (mirror_count_opp(policy) >= 4) {
-			u32 r1 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + LUT_ROW_SIZE);
-			u32 r3 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + 3 * LUT_ROW_SIZE);
-			int df = (int)FIELD_GET(LUT_FREQ, r1) - (int)FIELD_GET(LUT_FREQ, r3);
-			int dvs = (int)FIELD_GET(LUT_VOLT, r1) - (int)FIELD_GET(LUT_VOLT, r3);
-			if (df > 0 && dvs > 0) {
-				dv = ((s64)dvs * (int)(use_khz / 1000 - *orig_khz / 1000)) / df;
-				dv = (s64)(DIV_ROUND_UP_ULL((u64)max_t(s64, dv, 0),
-							    CPU_VOLT_STEP_RAW) * CPU_VOLT_STEP_RAW);
-				new_volt = *orig_volt + (unsigned int)dv;
+	if (idx == 0) {
+		if (use_khz > *orig_khz && (cpu_volt_follow || override_volt)) {
+			if (override_volt) {
+				new_volt = DIV_ROUND_UP(override_volt, CPU_VOLT_STEP_RAW) *
+						   CPU_VOLT_STEP_RAW;
+				if (new_volt < *orig_volt)
+					new_volt = *orig_volt;
+			} else if (nr_opp >= 4) {
+				u32 r1 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + LUT_ROW_SIZE);
+				u32 r3 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + 3 * LUT_ROW_SIZE);
+				int df = (int)FIELD_GET(LUT_FREQ, r1) - (int)FIELD_GET(LUT_FREQ, r3);
+				int dvs = (int)FIELD_GET(LUT_VOLT, r1) - (int)FIELD_GET(LUT_VOLT, r3);
+				if (df > 0 && dvs > 0) {
+					dv = ((s64)dvs * (int)(use_khz / 1000 - *orig_khz / 1000)) / df;
+					dv = (s64)(DIV_ROUND_UP_ULL((u64)max_t(s64, dv, 0),
+												CPU_VOLT_STEP_RAW) * CPU_VOLT_STEP_RAW);
+					new_volt = *orig_volt + (unsigned int)dv;
+				} else {
+					pr_warn("oc_mt6789: cpu%u has no usable LUT voltage slope; frequency-only fallback\n", rep_cpu);
+				}
 			} else {
-				pr_warn("oc_mt6789: cpu%u has no usable LUT voltage slope; frequency-only fallback\n", rep_cpu);
+				pr_warn("oc_mt6789: cpu%u has fewer than 4 OPPs; frequency-only fallback\n", rep_cpu);
 			}
-		} else {
-			pr_warn("oc_mt6789: cpu%u has fewer than 4 OPPs; frequency-only fallback\n", rep_cpu);
+			if (new_volt - *orig_volt > cpu_volt_max_delta_raw ||
+				new_volt > cpu_volt_abs_max()) {
+				pr_err("oc_mt6789: cpu%u voltage request %u raw refused (stock=%u, delta limit=%u, abs limit=%u)\n",
+					   rep_cpu, new_volt, *orig_volt, cpu_volt_max_delta_raw, cpu_volt_abs_max());
+				/* Keep the saved stock state intact so rollback/unload can restore it. */
+				cpufreq_cpu_put(policy);
+				return -EOVERFLOW;
+			}
 		}
-		if (new_volt - *orig_volt > cpu_volt_max_delta_raw ||
-		    new_volt > cpu_volt_abs_max()) {
-			pr_err("oc_mt6789: cpu%u voltage request %u raw refused (stock=%u, delta limit=%u, abs limit=%u)\n",
-			       rep_cpu, new_volt, *orig_volt, cpu_volt_max_delta_raw, cpu_volt_abs_max());
-			/* Keep the saved stock state intact so rollback/unload can restore it. */
+	} else if (target_khz && override_volt) {
+		new_volt = DIV_ROUND_UP(override_volt, CPU_VOLT_STEP_RAW) * CPU_VOLT_STEP_RAW;
+		if (new_volt > cpu_volt_abs_max() ||
+			new_volt > *orig_volt + cpu_volt_max_delta_raw ||
+			new_volt + cpu_volt_max_delta_raw < *orig_volt) {
+			pr_err("oc_mt6789: cpu%u idx%u voltage request %u raw refused (stock=%u, delta limit=%u, abs limit=%u)\n",
+				   rep_cpu, idx, new_volt, *orig_volt, cpu_volt_max_delta_raw, cpu_volt_abs_max());
 			cpufreq_cpu_put(policy);
 			return -EOVERFLOW;
 		}
@@ -959,17 +1044,22 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 
 	old_max = policy->max;
 
-	ret = quiesce_off_idx0(policy, c, &qos_req);
+	ret = quiesce_off_idx(policy, c, &qos_req, idx);
 	if (ret) {
 		cpufreq_cpu_put(policy);
 		return ret;
 	}
 
-	raw = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE]);
-	if (cpu_volt_write_enable) {
+	raw = readl_relaxed(row);
+	/*
+	 * Restoring an intermediate row always writes back the stock voltage bits
+	 * exactly as they were read at capture time, so a restore also works if
+	 * cpu_volt_write_enable was switched off after the patch.
+	 */
+	if (cpu_volt_write_enable || (idx && !target_khz)) {
 		raw = (raw & ~(LUT_FREQ | LUT_VOLT)) |
-		      FIELD_PREP(LUT_FREQ, use_khz / 1000) |
-		      FIELD_PREP(LUT_VOLT, new_volt);
+			  FIELD_PREP(LUT_FREQ, use_khz / 1000) |
+			  FIELD_PREP(LUT_VOLT, new_volt);
 	} else {
 		/*
 		 * Default, safe path: touch only the frequency bits. Whatever
@@ -982,41 +1072,133 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 		 */
 		raw = (raw & ~LUT_FREQ) | FIELD_PREP(LUT_FREQ, use_khz / 1000);
 	}
-	writel_relaxed(raw, c->reg_bases[REG_FREQ_LUT_TABLE]);
-	if (policy_idx >= 0) {
-		cpu_policy_applied_volt[policy_idx] = new_volt;
-		cpu_policy_voltage_active[policy_idx] =
-			use_khz > *orig_khz && new_volt > *orig_volt;
+	writel_relaxed(raw, row);
+
+	if (idx == 0) {
+		if (policy_idx >= 0) {
+			cpu_policy_applied_volt[policy_idx] = new_volt;
+			cpu_policy_voltage_active[policy_idx] =
+				use_khz > *orig_khz && new_volt > *orig_volt;
+		}
+		if (rep_cpu == cpu_ll_rep_cpu) {
+			g_ll_applied_volt = new_volt;
+			g_ll_voltage_active = use_khz > *orig_khz && new_volt > *orig_volt;
+		}
+		if (rep_cpu == cpu_b_rep_cpu) {
+			g_b_applied_volt = new_volt;
+			g_b_voltage_active = use_khz > *orig_khz && new_volt > *orig_volt;
+		}
 	}
-	if (rep_cpu == cpu_ll_rep_cpu) {
-		g_ll_applied_volt = new_volt;
-		g_ll_voltage_active = use_khz > *orig_khz && new_volt > *orig_volt;
-	}
-	if (rep_cpu == cpu_b_rep_cpu) {
-		g_b_applied_volt = new_volt;
-		g_b_voltage_active = use_khz > *orig_khz && new_volt > *orig_volt;
-	}
-	pr_info("oc_mt6789: cpu%u idx0 LUT freq=%u KHz voltage raw %u->%u%s\n",
-		rep_cpu, use_khz, *orig_volt, new_volt,
-		(use_khz > *orig_khz && new_volt > *orig_volt) ?
-		" (candidate voltage raised)" : "");
+	pr_info("oc_mt6789: cpu%u idx%u LUT freq=%u KHz voltage raw %u->%u%s%s\n",
+			rep_cpu, idx, use_khz, *orig_volt, new_volt,
+			(use_khz > *orig_khz && new_volt > *orig_volt) ?
+			" (candidate voltage raised)" : "",
+			(cpu_volt_write_enable || (idx && !target_khz)) ? "" : " (voltage NOT written: cpu_volt_write_enable=0)");
 
 	down_write(&policy->rwsem);
-	policy->freq_table[0].frequency = use_khz;
-	policy->cpuinfo.max_freq = use_khz;
-	policy->max = use_khz;
-	if (policy->min > use_khz || policy->min == old_max)
-		policy->min = use_khz;
+	policy->freq_table[idx].frequency = use_khz;
+	if (idx == 0) {
+		/* Max-state only: intermediate edits must never move these. */
+		policy->cpuinfo.max_freq = use_khz;
+		policy->max = use_khz;
+		if (policy->min > use_khz || policy->min == old_max)
+			policy->min = use_khz;
+	}
 	up_write(&policy->rwsem);
 
 	freq_qos_remove_request(&qos_req);
 
-	if (patch_em_table(rep_cpu, use_khz))
+	if (idx == 0 && patch_em_table(rep_cpu, use_khz))
 		pr_warn("oc_mt6789: cpu%u has no EM perf domain — cooling device may still pin stock max\n",
-			rep_cpu);
+				rep_cpu);
 
 	cpufreq_cpu_put(policy);
 	return 0;
+}
+
+/* Legacy entry point: max state (idx0). All pre-existing call sites use this. */
+static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
+							  unsigned int *orig_khz, unsigned int *orig_volt,
+							  bool *have_orig)
+{
+	return patch_cluster_idx(rep_cpu, 0, target_khz, orig_khz, orig_volt, have_orig);
+}
+
+/* Stock state of intermediate OPP rows, kept per policy slot and per index. */
+static unsigned int cpu_idx_orig_khz[MAX_CPU_POLICIES][LUT_MAX_ENTRIES];
+static unsigned int cpu_idx_orig_volt[MAX_CPU_POLICIES][LUT_MAX_ENTRIES];
+static bool         cpu_idx_have_orig[MAX_CPU_POLICIES][LUT_MAX_ENTRIES];
+
+static int cpu_patch_other_idx(unsigned int rep_cpu, unsigned int idx,
+							   unsigned int target_khz)
+{
+	int slot = cpu_policy_index(rep_cpu);
+	int ret;
+
+	if (slot < 0 || !idx || idx >= LUT_MAX_ENTRIES)
+		return -EINVAL;
+	/* Nothing requested and nothing previously patched on this row. */
+	if (!target_khz && !cpu_idx_have_orig[slot][idx])
+		return 0;
+
+	ret = patch_cluster_idx(rep_cpu, idx, target_khz,
+							&cpu_idx_orig_khz[slot][idx],
+							&cpu_idx_orig_volt[slot][idx],
+							&cpu_idx_have_orig[slot][idx]);
+	/* A successful restore leaves the row stock; recapture next time. */
+	if (!ret && !target_khz)
+		cpu_idx_have_orig[slot][idx] = false;
+	return ret;
+}
+
+static void cpu_restore_other_idx(void)
+{
+	unsigned int slot, idx;
+
+	for (slot = 0; slot < cpu_policy_count; slot++)
+		for (idx = 1; idx < LUT_MAX_ENTRIES; idx++)
+			if (cpu_idx_have_orig[slot][idx])
+				cpu_patch_other_idx(cpu_policy_reps[slot], idx, 0);
+}
+
+/* Called with oc_lock held and cpu_target_idx != 0. */
+static void cpu_oc_apply_other_idx_locked(void)
+{
+	unsigned int idx = cpu_target_idx;
+	int ret_ll, ret_b, ret_prime = 0;
+
+	ret_ll = cpu_patch_other_idx(cpu_ll_rep_cpu, idx, cpu_ll_target_khz);
+	ret_b  = cpu_patch_other_idx(cpu_b_rep_cpu, idx, cpu_b_target_khz);
+	if (cpu_policy_count >= 3)
+		ret_prime = cpu_patch_other_idx(cpu_prime_rep_cpu, idx, cpu_prime_target_khz);
+
+	if (ret_ll == -EINVAL || ret_b == -EINVAL || ret_prime == -EINVAL)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: cpu_target_idx=%u invalid (needs 1..nr_opp-2 on every cluster; little=%d big=%d prime=%d)",
+				 idx, ret_ll, ret_b, ret_prime);
+	else if (ret_ll == -EDOM || ret_b == -EDOM || ret_prime == -EDOM)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: idx%u freq must stay strictly between idx%u and idx%u (little=%d big=%d prime=%d)",
+				 idx, idx - 1, idx + 1, ret_ll, ret_b, ret_prime);
+	else if (ret_ll == -EOVERFLOW || ret_b == -EOVERFLOW || ret_prime == -EOVERFLOW)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: idx%u LUT voltage exceeded delta/absolute limit (little=%d big=%d prime=%d, delta=%u, abs=%u)",
+				 idx, ret_ll, ret_b, ret_prime, cpu_volt_max_delta_raw, cpu_volt_abs_max());
+	else if (ret_ll == -ERANGE || ret_b == -ERANGE || ret_prime == -ERANGE)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: idx%u target exceeds OC limit (little=%u big=%u prime=%u KHz)",
+				 idx, cpu_ll_target_khz, cpu_b_target_khz, cpu_prime_target_khz);
+	else if (ret_ll == -ETIMEDOUT || ret_b == -ETIMEDOUT || ret_prime == -ETIMEDOUT)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: cluster would not leave idx%u within %ums", idx, QUIESCE_TIMEOUT_US / 1000);
+	else if (ret_ll || ret_b || ret_prime)
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "FAIL: idx%u apply failed (little=%d big=%d prime=%d)", idx, ret_ll, ret_b, ret_prime);
+	else
+		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
+				 "OK: idx%u little=%u big=%u prime=%u KHz (0=stock restored), max state untouched",
+				 idx, cpu_ll_target_khz, cpu_b_target_khz,
+				 cpu_policy_count >= 3 ? cpu_prime_target_khz : 0);
 }
 
 static int cpu_oc_apply_set(const char *val, const struct kernel_param *kp)
@@ -1042,6 +1224,13 @@ static int cpu_oc_apply_set(const char *val, const struct kernel_param *kp)
 	}
 
 	mutex_lock(&oc_lock);
+
+	/* Intermediate OPP: separate path, never touches idx0 state or the guardian. */
+	if (cpu_target_idx) {
+		cpu_oc_apply_other_idx_locked();
+		mutex_unlock(&oc_lock);
+		return 0;
+	}
 
 	if (cpu_policy_targets_khz[0]) {
 		char targets[sizeof(cpu_policy_targets_khz)], *cursor, *token;
@@ -1119,16 +1308,25 @@ static int cpu_oc_apply_set(const char *val, const struct kernel_param *kp)
 			ret_ll = r;
 		}
 	} else {
-		if (cpu_ll_target_khz || g_ll_have_orig)
+		if (cpu_ll_target_khz || g_ll_have_orig) {
 			ret_ll = patch_cluster_idx0(cpu_ll_rep_cpu, cpu_ll_target_khz,
 				&g_ll_orig_khz, &g_ll_orig_volt, &g_ll_have_orig);
-		if (cpu_b_target_khz || g_b_have_orig)
+			if (!ret_ll)
+				g_ll_idx0_target = cpu_ll_target_khz;
+		}
+		if (cpu_b_target_khz || g_b_have_orig) {
 			ret_b = patch_cluster_idx0(cpu_b_rep_cpu, cpu_b_target_khz,
 				&g_b_orig_khz, &g_b_orig_volt, &g_b_have_orig);
-		if (cpu_policy_count >= 3 && (cpu_prime_target_khz || cpu_policy_have_orig[2]))
+			if (!ret_b)
+				g_b_idx0_target = cpu_b_target_khz;
+		}
+		if (cpu_policy_count >= 3 && (cpu_prime_target_khz || cpu_policy_have_orig[2])) {
 			ret_prime = patch_cluster_idx0(cpu_policy_reps[2], cpu_prime_target_khz,
 				&cpu_policy_orig_khz[2], &cpu_policy_orig_volt[2],
 				&cpu_policy_have_orig[2]);
+			if (!ret_prime)
+				g_prime_idx0_target = cpu_prime_target_khz;
+		}
 	}
 
 	if (ret_ll == -EOVERFLOW || ret_b == -EOVERFLOW || ret_prime == -EOVERFLOW)
@@ -1167,7 +1365,7 @@ static const struct kernel_param_ops cpu_oc_apply_ops = {
 	.get = cpu_oc_apply_get,
 };
 module_param_cb(cpu_oc_apply, &cpu_oc_apply_ops, &cpu_oc_apply, 0644);
-MODULE_PARM_DESC(cpu_oc_apply, "Write 1 to apply Little/Big targets and Prime target when a third policy exists");
+MODULE_PARM_DESC(cpu_oc_apply, "Write 1 to apply Little/Big targets and Prime target (when a third policy exists) to OPP cpu_target_idx (default idx0)");
 
 static int cpu_min_khz_set(unsigned int rep_cpu, unsigned int *requested,
 			   const char *val)
@@ -1394,12 +1592,12 @@ static int guardian_thread_fn(void *unused)
 						(i == 1 ? g_b_requested_min_khz :
 						(i == 2 ? g_prime_requested_min_khz : 0)));
 			} else {
-				guardian_check_one(cpu_ll_rep_cpu, cpu_ll_target_khz, g_ll_orig_khz,
+				guardian_check_one(cpu_ll_rep_cpu, g_ll_idx0_target, g_ll_orig_khz,
 					g_ll_have_orig, g_ll_requested_min_khz);
-				guardian_check_one(cpu_b_rep_cpu, cpu_b_target_khz, g_b_orig_khz,
+				guardian_check_one(cpu_b_rep_cpu, g_b_idx0_target, g_b_orig_khz,
 					g_b_have_orig, g_b_requested_min_khz);
 				if (cpu_policy_count >= 3)
-					guardian_check_one(cpu_prime_rep_cpu, cpu_prime_target_khz,
+					guardian_check_one(cpu_prime_rep_cpu, g_prime_idx0_target,
 						cpu_policy_orig_khz[2], cpu_policy_have_orig[2],
 						g_prime_requested_min_khz);
 			}
@@ -1538,7 +1736,7 @@ static int cpu_stats_refresh_set(const char *val, const struct kernel_param *kp)
 
 	mutex_lock(&oc_lock);
 	ret = do_stats_refresh(which == 1 ? cpu_ll_rep_cpu : cpu_b_rep_cpu,
-				which == 1 ? cpu_ll_target_khz : cpu_b_target_khz);
+				which == 1 ? g_ll_idx0_target : g_b_idx0_target);
 	if (ret == -ENOSYS)
 		snprintf(cpu_stats_refresh_result, sizeof(cpu_stats_refresh_result),
 			 "FAIL: stats symbols not resolved");
@@ -2133,6 +2331,7 @@ static void __exit oc_mt6789_exit(void)
 
 	mutex_lock(&oc_lock);
 	gpu_restore_working_table();
+	cpu_restore_other_idx();
 	/* Restore every independently controlled cluster, regardless of which one was active. */
 	if (g_ll_have_orig)
 		patch_cluster_idx0(cpu_ll_rep_cpu, 0,
@@ -2160,4 +2359,4 @@ module_exit(oc_mt6789_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Anomali1304");
 MODULE_DESCRIPTION("GPU (working_table) + CPU (cpufreq-hw LUT) OC for MT6789 Helio G99 — port for Linux 6.12 (UNTESTED)");
-MODULE_VERSION("1.0.0");
+MODULE_VERSION("1.1.0");
