@@ -415,12 +415,6 @@ static __nocfi int krp_gpufreq_commit_ret(struct kretprobe_instance *ri,
 	if (atomic_read(&oc_mt6789_suspended))
 		return 0;
 
-	/*
-	 * Only rows whose FREQUENCY differs from stock need our PLL fix-up.
-	 * Voltage-only edits (freq == stock) must not trigger a PLL rewrite on
-	 * every DVFS commit, otherwise a fully patched curve makes the workqueue
-	 * re-lock the PLL continuously.
-	 */
 	if (a->oppidx >= 0 && a->oppidx < GPU_OPP_MAX && g_gpu_patched[a->oppidx] &&
 	    sym_gpufreq_get_working_table) {
 		wt = (struct gpufreq_opp_info *)sym_gpufreq_get_working_table(TARGET_GPU);
@@ -434,6 +428,7 @@ static __nocfi int krp_gpufreq_commit_ret(struct kretprobe_instance *ri,
 	}
 	return 0;
 }
+
 
 static int lazy_map_hw(void)
 {
@@ -812,9 +807,9 @@ static unsigned int cpu_target_idx    = 0;
 module_param(cpu_target_idx, uint, 0644);
 MODULE_PARM_DESC(cpu_target_idx, "CPU OPP index patched by cpu_oc_apply using cpu_*_target_khz / cpu_*_volt_raw (default 0). idx>0: policy max/EM table are NOT touched; freq must stay strictly between idx-1 and idx+1; the last OPP is refused");
 module_param_named(cpu_little_target_khz, cpu_ll_target_khz, uint, 0644);
-MODULE_PARM_DESC(cpu_little_target_khz, "Little cluster target freq in KHz for OPP cpu_target_idx (0=leave alone; idx>0 rows are restored with cpu_oc_apply=2)");
+MODULE_PARM_DESC(cpu_little_target_khz, "Little cluster target freq in KHz for OPP cpu_target_idx (0=leave alone/restore)");
 module_param_named(cpu_big_target_khz, cpu_b_target_khz, uint, 0644);
-MODULE_PARM_DESC(cpu_big_target_khz, "Big cluster target freq in KHz for OPP cpu_target_idx (0=leave alone; idx>0 rows are restored with cpu_oc_apply=2)");
+MODULE_PARM_DESC(cpu_big_target_khz, "Big cluster target freq in KHz for OPP cpu_target_idx (0=leave alone/restore)");
 module_param_cb(cpu_prime_target_khz, &cpu_prime_target_ops, &cpu_prime_target_khz, 0644);
 MODULE_PARM_DESC(cpu_prime_target_khz, "Prime cluster idx0 target freq in KHz (active only when three CPU policies are detected; 0=leave alone)");
 
@@ -1015,10 +1010,16 @@ static int patch_cluster_idx(unsigned int rep_cpu, unsigned int idx,
 	if (idx == 0) {
 		if (use_khz > *orig_khz && (cpu_volt_follow || override_volt)) {
 			if (override_volt) {
+				/*
+				 * override_volt (cpu_*_volt_raw) now sets idx0's voltage in
+				 * either direction: higher than stock for the extra headroom
+				 * an overclocked max state may need, or lower than stock for
+				 * an undervolt while still running the overclocked frequency.
+				 * The old code silently floored this at *orig_volt; that
+				 * floor is gone, and the symmetric check below replaces it.
+				 */
 				new_volt = DIV_ROUND_UP(override_volt, CPU_VOLT_STEP_RAW) *
 						   CPU_VOLT_STEP_RAW;
-				if (new_volt < *orig_volt)
-					new_volt = *orig_volt;
 			} else if (nr_opp >= 4) {
 				u32 r1 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + LUT_ROW_SIZE);
 				u32 r3 = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + 3 * LUT_ROW_SIZE);
@@ -1035,13 +1036,24 @@ static int patch_cluster_idx(unsigned int rep_cpu, unsigned int idx,
 			} else {
 				pr_warn("oc_mt6789: cpu%u has fewer than 4 OPPs; frequency-only fallback\n", rep_cpu);
 			}
-			if (new_volt - *orig_volt > cpu_volt_max_delta_raw ||
-				new_volt > cpu_volt_abs_max()) {
-				pr_err("oc_mt6789: cpu%u voltage request %u raw refused (stock=%u, delta limit=%u, abs limit=%u)\n",
-					   rep_cpu, new_volt, *orig_volt, cpu_volt_max_delta_raw, cpu_volt_abs_max());
-				/* Keep the saved stock state intact so rollback/unload can restore it. */
-				cpufreq_cpu_put(policy);
-				return -EOVERFLOW;
+			/*
+			 * Signed delta: new_volt can now be either side of *orig_volt.
+			 * cpu_volt_max_delta_raw bounds the move in both directions
+			 * (same param idx>0 already uses symmetrically below), and
+			 * cpu_volt_abs_max() still caps the absolute ceiling.
+			 */
+			{
+				int volt_delta = (int)new_volt - (int)*orig_volt;
+
+				if (volt_delta > (int)cpu_volt_max_delta_raw ||
+					-volt_delta > (int)cpu_volt_max_delta_raw ||
+					new_volt > cpu_volt_abs_max()) {
+					pr_err("oc_mt6789: cpu%u voltage request %u raw refused (stock=%u, delta limit=%u, abs limit=%u)\n",
+						   rep_cpu, new_volt, *orig_volt, cpu_volt_max_delta_raw, cpu_volt_abs_max());
+					/* Keep the saved stock state intact so rollback/unload can restore it. */
+					cpufreq_cpu_put(policy);
+					return -EOVERFLOW;
+				}
 			}
 		}
 	} else if (target_khz && override_volt) {
@@ -1147,20 +1159,22 @@ static int cpu_patch_other_idx(unsigned int rep_cpu, unsigned int idx,
 							   unsigned int target_khz)
 {
 	int slot = cpu_policy_index(rep_cpu);
+	int ret;
 
 	if (slot < 0 || !idx || idx >= LUT_MAX_ENTRIES)
 		return -EINVAL;
-	/*
-	 * 0 = leave this row alone (so one cluster can be edited while the other
-	 * has its target at 0). Restoring is cpu_oc_apply=2 or module unload.
-	 */
-	if (!target_khz)
+	/* Nothing requested and nothing previously patched on this row. */
+	if (!target_khz && !cpu_idx_have_orig[slot][idx])
 		return 0;
 
-	return patch_cluster_idx(rep_cpu, idx, target_khz,
-							 &cpu_idx_orig_khz[slot][idx],
-							 &cpu_idx_orig_volt[slot][idx],
-							 &cpu_idx_have_orig[slot][idx]);
+	ret = patch_cluster_idx(rep_cpu, idx, target_khz,
+							&cpu_idx_orig_khz[slot][idx],
+							&cpu_idx_orig_volt[slot][idx],
+							&cpu_idx_have_orig[slot][idx]);
+	/* A successful restore leaves the row stock; recapture next time. */
+	if (!ret && !target_khz)
+		cpu_idx_have_orig[slot][idx] = false;
+	return ret;
 }
 
 static void cpu_restore_other_idx(void)
@@ -1169,14 +1183,8 @@ static void cpu_restore_other_idx(void)
 
 	for (slot = 0; slot < cpu_policy_count; slot++)
 		for (idx = 1; idx < LUT_MAX_ENTRIES; idx++)
-			if (cpu_idx_have_orig[slot][idx]) {
-				/* Row is stock again after a successful restore; recapture next time. */
-				if (!patch_cluster_idx(cpu_policy_reps[slot], idx, 0,
-									   &cpu_idx_orig_khz[slot][idx],
-									   &cpu_idx_orig_volt[slot][idx],
-									   &cpu_idx_have_orig[slot][idx]))
-					cpu_idx_have_orig[slot][idx] = false;
-			}
+			if (cpu_idx_have_orig[slot][idx])
+				cpu_patch_other_idx(cpu_policy_reps[slot], idx, 0);
 }
 
 /* Called with oc_lock held and cpu_target_idx != 0. */
@@ -1214,7 +1222,7 @@ static void cpu_oc_apply_other_idx_locked(void)
 				 "FAIL: idx%u apply failed (little=%d big=%d prime=%d)", idx, ret_ll, ret_b, ret_prime);
 	else
 		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
-				 "OK: idx%u little=%u big=%u prime=%u KHz (0=left alone), max state untouched",
+				 "OK: idx%u little=%u big=%u prime=%u KHz (0=stock restored), max state untouched",
 				 idx, cpu_ll_target_khz, cpu_b_target_khz,
 				 cpu_policy_count >= 3 ? cpu_prime_target_khz : 0);
 }
@@ -1226,7 +1234,7 @@ static int cpu_oc_apply_set(const char *val, const struct kernel_param *kp)
 
 	if (kstrtouint(val, 10, &trigger))
 		return -EINVAL;
-	if (trigger != 1 && trigger != 2)
+	if (trigger != 1)
 		return 0;
 
 	if (!cpu_policy_discovery_ok || !cpu_policy_count || cpu_policy_overflow) {
@@ -1242,15 +1250,6 @@ static int cpu_oc_apply_set(const char *val, const struct kernel_param *kp)
 	}
 
 	mutex_lock(&oc_lock);
-
-	/* 2 = put every previously edited intermediate OPP row back to stock (idx0 untouched). */
-	if (trigger == 2) {
-		cpu_restore_other_idx();
-		snprintf(cpu_oc_result, sizeof(cpu_oc_result),
-				 "OK: intermediate OPP rows restored to stock (idx0 untouched)");
-		mutex_unlock(&oc_lock);
-		return 0;
-	}
 
 	/* Intermediate OPP: separate path, never touches idx0 state or the guardian. */
 	if (cpu_target_idx) {
@@ -1392,7 +1391,7 @@ static const struct kernel_param_ops cpu_oc_apply_ops = {
 	.get = cpu_oc_apply_get,
 };
 module_param_cb(cpu_oc_apply, &cpu_oc_apply_ops, &cpu_oc_apply, 0644);
-MODULE_PARM_DESC(cpu_oc_apply, "Write 1 to apply Little/Big targets and Prime target (when a third policy exists) to OPP cpu_target_idx (default idx0); write 2 to restore all edited idx>0 rows to stock");
+MODULE_PARM_DESC(cpu_oc_apply, "Write 1 to apply Little/Big targets and Prime target (when a third policy exists) to OPP cpu_target_idx (default idx0)");
 
 static int cpu_min_khz_set(unsigned int rep_cpu, unsigned int *requested,
 			   const char *val)
